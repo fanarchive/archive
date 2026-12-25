@@ -53,9 +53,8 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-      # Only for private repos, so the images are not published
       - name: Create and merge PR
-        if: ${{ !cancelled() && github.event.repository.private }}
+        # if: ${{ !cancelled() && github.event.repository.private }}
         env:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ github.ref_name }}
