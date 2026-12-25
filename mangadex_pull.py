@@ -6,12 +6,14 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
 
 BASE_URL = "https://api.mangadex.org"
-PAGE_DELAY = 0.5       # seconds between images
+PAGE_DELAY = 0.1       # pause per worker after each image
+WORKERS = 8            # images downloaded at the same time
 AT_HOME_DELAY = 1.6    # the /at-home/server endpoint allows about 40 requests/minute
 MAX_ATTEMPTS = 4
 
@@ -274,16 +276,20 @@ def download_chapter(chapter: dict, manga_dir: Path, credit_pages: int) -> int:
     base = f"{data['baseUrl']}/data/{data['chapter']['hash']}"
 
     first_credit = len(files) - min(credit_pages, len(files))
-    errors = 0
-    for i, name in enumerate(files):
+    def fetch(page) -> int:
+        i, name = page
         target = folder / "credit" if i >= first_credit else folder
         target.mkdir(exist_ok=True)
         ext = os.path.splitext(name)[1]
         try:
             download_file(f"{base}/{name}", target / f"{i + 1:03d}{ext}")
+            return 0
         except (RuntimeError, OSError) as e:
             print(f"  FAILED page {i + 1}: {e}")
-            errors += 1
+            return 1
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        errors = sum(pool.map(fetch, enumerate(files)))
 
     groups = ", ".join(group_names(chapter)) or "unknown group"
     print(f"  chap {chapter_key(chapter)} [{groups}]: "
