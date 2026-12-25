@@ -110,7 +110,7 @@ def parse_list(path: Path) -> list[dict]:
             continue
         if line.startswith("#"):
             entries.append({"name": line.lstrip("#").strip(), "uuid": None,
-                            "chapters": None, "groups": [], "languages": ["vi"]})
+                            "chapters": None, "groups": [], "users": [], "languages": ["vi"]})
             continue
         if not line.startswith("-") or not entries:
             sys.exit(f"{path}:{number}: unexpected line: {line}")
@@ -126,7 +126,9 @@ def parse_list(path: Path) -> list[dict]:
                 entry["chapters"] = parse_chapter_spec(value)
             elif key == "group":
                 entry["groups"] = split_list(value)
-            elif key == "lang":
+            elif key == "user":
+                entry["users"] = split_list(value)
+            elif key in ("language", "lang"):
                 entry["languages"] = split_list(value) or ["vi"]
             elif uuid:
                 entry["uuid"] = uuid[0].lower()
@@ -152,7 +154,7 @@ def get_chapters(uuid: str, language: str) -> list[dict]:
             "order[chapter]": "asc",
             "limit": limit,
             "offset": offset,
-            "includes[]": ["scanlation_group"],
+            "includes[]": ["scanlation_group", "user"],
         }).json()
         chapters.extend(data["data"])
         offset += limit
@@ -165,6 +167,12 @@ def group_names(chapter: dict) -> list[str]:
     return [r.get("attributes", {}).get("name", "")
             for r in chapter.get("relationships", [])
             if r.get("type") == "scanlation_group"]
+
+
+def uploader_name(chapter: dict) -> str:
+    return next((r.get("attributes", {}).get("username", "")
+                 for r in chapter.get("relationships", [])
+                 if r.get("type") == "user"), "")
 
 
 def chapter_key(chapter: dict) -> str:
@@ -188,16 +196,19 @@ def in_ranges(chapter: dict, ranges) -> bool:
 def select_chapters(entry: dict) -> list[dict]:
     """Pick one version of each chapter.
 
-    Languages and groups listed first have priority. Without a group line,
-    the group with the most chapters is preferred.
+    Languages listed first have priority, then listed groups, then listed
+    uploaders. With neither a group nor a user line, the group with the most
+    chapters is preferred.
     """
-    wanted = [g.casefold() for g in entry["groups"]]
-    picked = {}
+    groups = [g.casefold() for g in entry["groups"]]
+    users = [u.casefold() for u in entry["users"]]
+    picked, skipped = {}, {}
 
     for language in entry["languages"]:
         chapters = [c for c in get_chapters(entry["uuid"], language)
                     if not c["attributes"].get("externalUrl")  # hosted elsewhere
-                    and c["attributes"].get("pages", 0) > 0]
+                    and c["attributes"].get("pages", 0) > 0
+                    and in_ranges(c, entry["chapters"])]
 
         counts = {}
         for c in chapters:
@@ -206,20 +217,28 @@ def select_chapters(entry: dict) -> list[dict]:
 
         def rank(c):
             names = group_names(c)
-            listed = [wanted.index(n.casefold()) for n in names if n.casefold() in wanted]
-            return (min(listed, default=len(wanted)),
-                    -max((counts[n] for n in names), default=0))
-
-        if wanted:
-            found = {n.casefold() for n in counts}
-            if not found.intersection(wanted):
-                print(f"  No listed group for '{language}'. Available: "
-                      f"{', '.join(sorted(counts)) or 'none'}")
-            chapters = [c for c in chapters if rank(c)[0] < len(wanted)]
+            by_group = [groups.index(n.casefold()) for n in names
+                        if n.casefold() in groups]
+            most = -max((counts[n] for n in names), default=0)
+            if by_group:
+                return (0, min(by_group), most)
+            uploader = uploader_name(c).casefold()
+            if uploader in users:
+                return (1, users.index(uploader), most)
+            return (2, 0, most)
 
         for c in sorted(chapters, key=rank):
-            if in_ranges(c, entry["chapters"]):
+            if (groups or users) and rank(c)[0] == 2:
+                source = (f"group: {', '.join(group_names(c)) or 'none'}, "
+                          f"user: {uploader_name(c) or 'unknown'}, {language}")
+                skipped.setdefault(chapter_key(c), set()).add(source)
+            else:
                 picked.setdefault(chapter_key(c), c)
+
+    # Show what to add to uuid.md for chapters that no listed source has
+    for key, sources in skipped.items():
+        if key not in picked:
+            print(f"  Skipped chap {key}, available from: {'; '.join(sorted(sources))}")
 
     def order(key):
         number = to_number(key)
