@@ -1,0 +1,86 @@
+name: MangaDex pull
+
+on:
+  workflow_dispatch:
+    inputs:
+      credit_pages:
+        description: "Last pages of each chapter to move into credit/"
+        default: "1"
+  push:
+    paths:
+      - uuid.md
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: mangadex-pull
+  cancel-in-progress: false
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      # Optional: put the whole content of proxy.yml in a secret named PROXY_YML
+      - name: Write proxy.yml
+        env:
+          PROXY_YML: ${{ secrets.PROXY_YML }}
+        run: |
+          if [ -n "$PROXY_YML" ]; then printf '%s' "$PROXY_YML" > proxy.yml; fi
+
+      - name: Download chapters
+        env:
+          CREDIT_PAGES: ${{ inputs.credit_pages || '1' }}
+        run: python -u mangadex_pull.py --credit-pages "$CREDIT_PAGES" --max-minutes 300
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: manga-${{ github.run_number }}
+          path: input/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: warn
+
+      # Only for private repos, so the images are not published
+      - name: Create and merge PR
+        if: ${{ !cancelled() && github.event.repository.private }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.ref_name }}
+          BRANCH: manga/run-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          [ -d input ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+
+          # One commit and push per chapter, to stay under GitHub's push size limit
+          find input -mindepth 2 -maxdepth 2 -type d -print0 | sort -zV |
+          while IFS= read -r -d '' dir; do
+            git add -f -- "$dir"
+            git diff --cached --quiet && continue
+            git commit -q -m "Add ${dir#input/}"
+            git push -q origin "$BRANCH"
+          done
+
+          if [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]; then
+            echo "No new pages."
+            exit 0
+          fi
+
+          gh pr create --base "$BASE" --head "$BRANCH" \
+            --title "Manga download #${GITHUB_RUN_NUMBER}" \
+            --body "Downloaded by workflow run ${GITHUB_RUN_ID}."
+          gh pr merge "$BRANCH" --merge --delete-branch
